@@ -25,13 +25,19 @@ export const SearchPage: React.FC = () => {
     currentUser,
     viewBookDetails,
     setCurrentTab,
-    language
+    language,
+    loadRecentProgress
   } = useApp();
 
   // Search input state
   const [searchQuery, setSearchQuery] = useState('');
   const [searchFilter, setSearchFilter] = useState<'all' | 'title' | 'author'>('all');
   const [activeSubTab, setActiveSubTab] = useState<'books' | 'groups' | 'quotes' | 'people' | 'listopia'>('books');
+
+  // Listopia ranks other members' progress, which is not loaded at sign-in.
+  useEffect(() => {
+    if (activeSubTab === 'listopia') loadRecentProgress();
+  }, [activeSubTab, loadRecentProgress]);
 
   // Search execution states
   const [searchResults, setSearchResults] = useState<SearchBookResult[]>([]);

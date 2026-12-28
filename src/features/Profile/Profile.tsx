@@ -53,12 +53,18 @@ export const Profile: React.FC = () => {
     language,
     showToast,
     buddyReads,
-    addComment
+    addComment,
+    loadProgressForUser
   } = useApp();
 
   const targetUser = viewedUser || currentUser;
   const isOwnProfile = targetUser.id === currentUser.id;
   const following = isFollowing(targetUser.id);
+
+  // A browsed profile's bookshelf lives in its own scoped query.
+  useEffect(() => {
+    loadProgressForUser(targetUser.id);
+  }, [targetUser.id, loadProgressForUser]);
 
   // Profile edit states
   const [isEditing, setIsEditing] = useState(false);

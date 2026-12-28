@@ -1,11 +1,11 @@
 "use client";
 
-import React, { createContext, useContext, useState, useEffect, useMemo } from 'react';
+import React, { createContext, useContext, useState, useEffect, useMemo, useCallback, useRef } from 'react';
 import type { User, Book, ReadingProgress, Post, ReadingGoal, Comment, Story, Shelf, BuddyRead, BuddyMessage, Notification } from '../types';
 import { auth, db, isDemoMode, firebaseConfigError, simulateGoogleSignIn, signInWithGoogleReal } from '../lib/firebase';
 import { onAuthStateChanged, signOut } from 'firebase/auth';
-import { collection, doc, setDoc, getDoc, getDocs, query, where, limit, deleteDoc, writeBatch } from 'firebase/firestore';
-import { canDeletePost, filterOwnedRecordsForSync, FIRESTORE_QUERY_LIMITS } from '../lib/firestoreSync';
+import { collection, doc, setDoc, getDoc, getDocs, query, where, orderBy, limit, deleteDoc, writeBatch } from 'firebase/firestore';
+import { canDeletePost, diffSyncDocs, filterOwnedRecordsForSync, mergeProgressRows, FIRESTORE_QUERY_LIMITS } from '../lib/firestoreSync';
 import { computeProgressTransition } from '../lib/progressUtils';
 import { safeStorageGet, safeStorageRemove, safeStorageSet } from '../lib/storage';
 import { clampGoalTarget, createUniqueId } from '../lib/idAndMath';
@@ -37,6 +37,40 @@ const cleanUndefined = <T,>(obj: T): T => {
 
 const toFirestoreData = <T extends object>(obj: T): Record<string, unknown> =>
   cleanUndefined({ ...obj }) as Record<string, unknown>;
+
+// Cross-user "recent reading activity" is bounded by date and row count.
+const RECENT_PROGRESS_WINDOW_DAYS = 90;
+const RECENT_PROGRESS_LIMIT = 50;
+
+interface SyncableState {
+  books: Book[];
+  readingProgress: ReadingProgress[];
+  goals: ReadingGoal[];
+  posts: Post[];
+  stories: Story[];
+  shelves: Shelf[];
+  buddyReads: BuddyRead[];
+  buddyMessages: BuddyMessage[];
+  notifications: Notification[];
+}
+
+// Docs the signed-in user syncs, keyed by collection. Shared by the baseline
+// seeding and the outbound sync so both hash identical payloads.
+const buildSyncDocs = (userId: string, state: SyncableState) => {
+  const owned = filterOwnedRecordsForSync(userId, state);
+  const toDoc = <T extends { id: string }>(item: T) => ({ id: item.id, data: toFirestoreData(item) });
+  return {
+    books: state.books.map(toDoc),
+    progress: owned.readingProgress.map(toDoc),
+    goals: owned.goals.map((g) => ({ id: `${g.userId}_${g.year}`, data: toFirestoreData(g) })),
+    posts: owned.posts.map(toDoc),
+    stories: owned.stories.map(toDoc),
+    shelves: owned.shelves.map(toDoc),
+    buddyReads: owned.buddyReads.map(toDoc),
+    buddyMessages: owned.buddyMessages.map(toDoc),
+    notifications: owned.notifications.map(toDoc),
+  };
+};
 
 interface AppContextProps {
   currentUser: User;
@@ -87,6 +121,9 @@ interface AppContextProps {
   markAllNotificationsRead: () => void;
   followUser: (targetUserId: string) => void;
   isFollowing: (targetUserId: string) => boolean;
+  loadProgressForUser: (userId: string) => Promise<void>;
+  loadProgressForBooks: (bookIds: string[]) => Promise<void>;
+  loadRecentProgress: () => Promise<void>;
   language: 'id' | 'en';
   setLanguage: (lang: 'id' | 'en') => void;
   actionError: string | null;
@@ -172,6 +209,17 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   const [buddyReads, setBuddyReads] = useState<BuddyRead[]>([]);
   const [buddyMessages, setBuddyMessages] = useState<BuddyMessage[]>([]);
   const [notifications, setNotifications] = useState<Notification[]>([]);
+
+  // Payload last written (or read) per Firestore doc, scoped to the user it
+  // belongs to.
+  const firestoreSyncRef = useRef<{ userId: string; docs: Record<string, Map<string, string>> }>({
+    userId: '',
+    docs: {},
+  });
+
+  // Progress scopes already fetched, so revisiting a profile or book does not
+  // query again.
+  const progressScopesRef = useRef<Set<string>>(new Set());
 
   const viewBookDetails = (book: Book) => {
     setPreviousTab(currentTab === 'book-details' ? previousTab : currentTab);
@@ -278,13 +326,18 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
       const booksQuery = query(collection(firestoreDb, 'books'), limit(FIRESTORE_QUERY_LIMITS.books));
       const usersQuery = query(collection(firestoreDb, 'users'), limit(FIRESTORE_QUERY_LIMITS.users));
-      const progressQuery = query(collection(firestoreDb, 'progress'), limit(FIRESTORE_QUERY_LIMITS.progress));
+      // Only the signed-in member's rows; others load per user, per book or by recency.
+      const progressQuery = query(collection(firestoreDb, 'progress'), where('userId', '==', userId));
       const goalsQuery = query(
         collection(firestoreDb, 'goals'),
         where('userId', '==', userId),
         limit(FIRESTORE_QUERY_LIMITS.goals)
       );
-      const postsQuery = query(collection(firestoreDb, 'posts'), limit(FIRESTORE_QUERY_LIMITS.posts));
+      const postsQuery = query(
+        collection(firestoreDb, 'posts'),
+        orderBy('createdAt', 'desc'),
+        limit(FIRESTORE_QUERY_LIMITS.posts)
+      );
       const storiesQuery = query(collection(firestoreDb, 'stories'), limit(FIRESTORE_QUERY_LIMITS.stories));
       const shelvesQuery = query(collection(firestoreDb, 'shelves'), limit(FIRESTORE_QUERY_LIMITS.shelves));
       const buddyReadsQuery = query(
@@ -342,7 +395,9 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       progressSnap.forEach((docSnap) => {
         progressList.push(docSnap.data() as ReadingProgress);
       });
-      setReadingProgress(progressList);
+      // Keep other members' rows that were loaded while this read was in flight.
+      setReadingProgress((prev) => [...prev.filter((p) => p.userId !== userId), ...progressList]);
+      progressScopesRef.current.add(`user:${userId}`);
 
       const goalsList: ReadingGoal[] = [];
       goalsSnap.forEach((docSnap) => {
@@ -385,6 +440,25 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         notificationsList.push(docSnap.data() as Notification);
       });
       setNotifications(notificationsList);
+
+      // All of the above is already stored remotely: record it as the sync
+      // baseline so the outbound sync does not echo it back.
+      const fetchedDocs = buildSyncDocs(userId, {
+        books: booksList,
+        readingProgress: progressList,
+        goals: goalsList,
+        posts: postsList,
+        stories: storiesList,
+        shelves: shelvesList,
+        buddyReads: buddyReadsList,
+        buddyMessages: buddyMessagesList,
+        notifications: notificationsList,
+      });
+      const baseline: Record<string, Map<string, string>> = {};
+      for (const [name, docs] of Object.entries(fetchedDocs)) {
+        baseline[name] = diffSyncDocs(undefined, docs).next;
+      }
+      firestoreSyncRef.current = { userId, docs: baseline };
     } catch (e) {
       logger.warn('firestore.inbound_sync_fallback', { error: e });
       const prefix = `akra_${userId}_`;
@@ -401,12 +475,23 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     }
   };
 
-  // Sync to Firestore via chunked writeBatch (only current user's owned documents)
+  // Sync to Firestore via chunked writeBatch: only the current user's owned
+  // documents whose payload changed since the last sync.
   const syncDataToFirestore = async () => {
     const firestoreDb = db;
     if (isDemoMode || !firestoreDb || currentUser.id === 'guest') return;
-    try {
-      const owned = filterOwnedRecordsForSync(currentUser.id, {
+
+    // A different account owns a different baseline.
+    if (firestoreSyncRef.current.userId !== currentUser.id) {
+      firestoreSyncRef.current = { userId: currentUser.id, docs: {} };
+    }
+    const synced = firestoreSyncRef.current.docs;
+
+    // Record every new baseline before the first await, so an overlapping run
+    // neither writes a doc twice nor overwrites it with this older snapshot.
+    const pending = Object.entries(
+      buildSyncDocs(currentUser.id, {
+        books,
         readingProgress,
         goals,
         posts,
@@ -415,30 +500,36 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         buddyReads,
         buddyMessages,
         notifications,
-      });
+      })
+    ).map(([name, docs]) => {
+      const { changed, next } = diffSyncDocs(synced[name], docs);
+      synced[name] = next;
+      return { name, changed, next };
+    });
 
-      const ops: Array<{ ref: ReturnType<typeof doc>; data: Record<string, unknown> }> = [
-        ...books.map((book) => ({ ref: doc(firestoreDb, 'books', book.id), data: toFirestoreData(book) })),
-        ...owned.readingProgress.map((p) => ({ ref: doc(firestoreDb, 'progress', p.id), data: toFirestoreData(p) })),
-        ...owned.goals.map((g) => ({ ref: doc(firestoreDb, 'goals', `${g.userId}_${g.year}`), data: toFirestoreData(g) })),
-        ...owned.posts.map((post) => ({ ref: doc(firestoreDb, 'posts', post.id), data: toFirestoreData(post) })),
-        ...owned.stories.map((story) => ({ ref: doc(firestoreDb, 'stories', story.id), data: toFirestoreData(story) })),
-        ...owned.shelves.map((shelf) => ({ ref: doc(firestoreDb, 'shelves', shelf.id), data: toFirestoreData(shelf) })),
-        ...owned.buddyReads.map((br) => ({ ref: doc(firestoreDb, 'buddyReads', br.id), data: toFirestoreData(br) })),
-        ...owned.buddyMessages.map((bm) => ({ ref: doc(firestoreDb, 'buddyMessages', bm.id), data: toFirestoreData(bm) })),
-        ...owned.notifications.map((notif) => ({ ref: doc(firestoreDb, 'notifications', notif.id), data: toFirestoreData(notif) })),
-      ];
-
-      const CHUNK_SIZE = 450;
-      for (let i = 0; i < ops.length; i += CHUNK_SIZE) {
-        const batch = writeBatch(firestoreDb);
-        for (const op of ops.slice(i, i + CHUNK_SIZE)) {
-          batch.set(op.ref, op.data);
+    const CHUNK_SIZE = 450;
+    for (const { name, changed, next } of pending) {
+      let committed = 0;
+      try {
+        while (committed < changed.length) {
+          const chunk = changed.slice(committed, committed + CHUNK_SIZE);
+          const batch = writeBatch(firestoreDb);
+          for (const entry of chunk) {
+            batch.set(doc(firestoreDb, name, entry.id), entry.data);
+          }
+          await batch.commit();
+          committed += chunk.length;
         }
-        await batch.commit();
+      } catch (e) {
+        // Forget the uncommitted docs so the next state change retries them,
+        // including in a newer baseline that still holds the same payload.
+        for (const { id } of changed.slice(committed)) {
+          const failedHash = next.get(id);
+          next.delete(id);
+          if (synced[name].get(id) === failedHash) synced[name].delete(id);
+        }
+        logger.error('firestore.outbound_sync_failed', { error: e, collection: name });
       }
-    } catch (e) {
-      logger.error('firestore.outbound_sync_failed', { error: e });
     }
   };
 
@@ -481,6 +572,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         setReadingProgress([]);
         setPosts([]);
         setGoals([]);
+        progressScopesRef.current = new Set();
       }
       setIsLoaded(true);
     });
@@ -560,6 +652,67 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     }, 400);
     return () => clearTimeout(timer);
   }, [books, readingProgress, posts, goals, stories, shelves, buddyReads, buddyMessages, notifications, currentUser.id, isLoaded]);
+
+  // Progress is never read as a whole collection. Rows are fetched for the
+  // signed-in member, a browsed profile, a viewed book, or recent activity.
+  const mergeProgress = useCallback((rows: ReadingProgress[]) => {
+    setReadingProgress((prev) => mergeProgressRows(prev, rows, currentUser.id));
+  }, [currentUser.id]);
+
+  const loadProgressForUser = useCallback(async (targetUserId: string) => {
+    const firestoreDb = db;
+    if (isDemoMode || !firestoreDb || currentUser.id === 'guest') return;
+    const key = `user:${targetUserId}`;
+    if (progressScopesRef.current.has(key)) return;
+    progressScopesRef.current.add(key);
+    try {
+      const snap = await getDocs(query(collection(firestoreDb, 'progress'), where('userId', '==', targetUserId)));
+      mergeProgress(snap.docs.map((row) => row.data() as ReadingProgress));
+    } catch (e) {
+      progressScopesRef.current.delete(key);
+      logger.warn('firestore.progress_load_failed', { error: e, scope: 'user' });
+    }
+  }, [currentUser.id, mergeProgress]);
+
+  const loadProgressForBooks = useCallback(async (bookIds: string[]) => {
+    const firestoreDb = db;
+    if (isDemoMode || !firestoreDb || currentUser.id === 'guest' || bookIds.length === 0) return;
+    // Firestore caps `in` at 30 values; library copies of one title rarely exceed it.
+    const ids = bookIds.slice(0, 30);
+    const key = `books:${[...ids].sort().join(',')}`;
+    if (progressScopesRef.current.has(key)) return;
+    progressScopesRef.current.add(key);
+    try {
+      const snap = await getDocs(query(collection(firestoreDb, 'progress'), where('bookId', 'in', ids)));
+      mergeProgress(snap.docs.map((row) => row.data() as ReadingProgress));
+    } catch (e) {
+      progressScopesRef.current.delete(key);
+      logger.warn('firestore.progress_load_failed', { error: e, scope: 'books' });
+    }
+  }, [currentUser.id, mergeProgress]);
+
+  const loadRecentProgress = useCallback(async () => {
+    const firestoreDb = db;
+    if (isDemoMode || !firestoreDb || currentUser.id === 'guest') return;
+    const key = 'recent';
+    if (progressScopesRef.current.has(key)) return;
+    progressScopesRef.current.add(key);
+    try {
+      const since = new Date(Date.now() - RECENT_PROGRESS_WINDOW_DAYS * 24 * 60 * 60 * 1000).toISOString();
+      const snap = await getDocs(
+        query(
+          collection(firestoreDb, 'progress'),
+          where('updatedAt', '>=', since),
+          orderBy('updatedAt', 'desc'),
+          limit(RECENT_PROGRESS_LIMIT)
+        )
+      );
+      mergeProgress(snap.docs.map((row) => row.data() as ReadingProgress));
+    } catch (e) {
+      progressScopesRef.current.delete(key);
+      logger.warn('firestore.progress_load_failed', { error: e, scope: 'recent' });
+    }
+  }, [currentUser.id, mergeProgress]);
 
   // Autentikasi Actions
   const loginWithGoogle = async () => {
@@ -1095,6 +1248,9 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       markAllNotificationsRead,
       followUser,
       isFollowing,
+      loadProgressForUser,
+      loadProgressForBooks,
+      loadRecentProgress,
       language,
       setLanguage,
       actionError,
@@ -1126,6 +1282,9 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       buddyMessages,
       notifications,
       unreadNotificationCount,
+      loadProgressForUser,
+      loadProgressForBooks,
+      loadRecentProgress,
       language,
       actionError,
       toast,

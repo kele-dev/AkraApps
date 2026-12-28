@@ -29,7 +29,8 @@ export const BookDetails: React.FC = () => {
     addBuddyMessage,
     viewBookDetails,
     language,
-    showToast
+    showToast,
+    loadProgressForBooks
   } = useApp();
 
   const [richDetail, setRichDetail] = useState<RichBookDetail | null>(null);
@@ -283,6 +284,20 @@ export const BookDetails: React.FC = () => {
   const currentShelf = progress ? progress.status : null; // 'WANT_TO_READ' | 'READING' | 'COMPLETED' | null
   const displayedUserRating = userRating || resolveUserBookRating(progress);
 
+  // Library copies of this title/author, so social counts cover all of them.
+  const allMatchingBookIds = richDetail
+    ? books
+        .filter(b => b.title.toLowerCase() === richDetail.title.toLowerCase() && b.author.toLowerCase() === richDetail.author.toLowerCase())
+        .map(b => b.id)
+    : [];
+  const matchingBookIdsKey = allMatchingBookIds.join(',');
+
+  // Rows for this book are fetched on demand instead of scanning the collection.
+  useEffect(() => {
+    if (matchingBookIdsKey) loadProgressForBooks(matchingBookIdsKey.split(','));
+  }, [matchingBookIdsKey, loadProgressForBooks]);
+
+
   if (!selectedBook || !richDetail) {
     return (
       <div className="flex flex-col items-center py-20 gap-4 text-text-slate-medium">
@@ -295,9 +310,6 @@ export const BookDetails: React.FC = () => {
   }
 
   // Find all books in the database matching this title and author
-  const allMatchingBookIds = books
-    .filter(b => b.title.toLowerCase() === richDetail.title.toLowerCase() && b.author.toLowerCase() === richDetail.author.toLowerCase())
-    .map(b => b.id);
   const appProgressesForThisBook = readingProgress.filter(p => allMatchingBookIds.includes(p.bookId));
 
   const currentlyReadingCount = appProgressesForThisBook.filter(p => p.status === 'READING').length;

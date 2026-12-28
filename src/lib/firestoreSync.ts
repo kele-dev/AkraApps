@@ -5,7 +5,7 @@ export const FIRESTORE_QUERY_LIMITS = {
   users: 200,
   progress: 200,
   goals: 50,
-  posts: 100,
+  posts: 200,
   stories: 100,
   shelves: 100,
   buddyReads: 100,
@@ -78,4 +78,34 @@ export function filterOwnedRecordsForSync<
       (n) => n.userId === currentUserId || n.fromUserId === currentUserId
     ),
   };
+}
+
+export function diffSyncDocs<T>(
+  previous: ReadonlyMap<string, string> | undefined,
+  docs: Array<{ id: string; data: T }>
+): { changed: Array<{ id: string; data: T }>; next: Map<string, string> } {
+  const next = new Map<string, string>();
+  const changed: Array<{ id: string; data: T }> = [];
+  for (const entry of docs) {
+    const hash = JSON.stringify(entry.data);
+    next.set(entry.id, hash);
+    if (previous?.get(entry.id) !== hash) changed.push(entry);
+  }
+  return { changed, next };
+}
+
+// Fetched rows win, except over the current user's own local rows: a local edit
+// may not have been written yet.
+export function mergeProgressRows(
+  prev: ReadingProgress[],
+  rows: ReadingProgress[],
+  currentUserId: string
+): ReadingProgress[] {
+  if (rows.length === 0) return prev;
+  const byId = new Map(prev.map((row) => [row.id, row]));
+  for (const row of rows) {
+    if (row.userId === currentUserId && byId.has(row.id)) continue;
+    byId.set(row.id, row);
+  }
+  return [...byId.values()];
 }
