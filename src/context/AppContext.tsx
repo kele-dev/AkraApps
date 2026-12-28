@@ -1,71 +1,75 @@
 "use client";
 
-import React, { createContext, useContext, useState, useEffect, useRef, useCallback } from 'react';
+import React, { createContext, useContext, useState, useEffect, useMemo, useCallback, useRef } from 'react';
 import type { User, Book, ReadingProgress, Post, ReadingGoal, Comment, Story, Shelf, BuddyRead, BuddyMessage, Notification } from '../types';
-import { auth, db, isDemoMode, simulateGoogleSignIn, signInWithGoogleReal } from '../lib/firebase';
+import { auth, db, isDemoMode, firebaseConfigError, simulateGoogleSignIn, signInWithGoogleReal } from '../lib/firebase';
 import { onAuthStateChanged, signOut } from 'firebase/auth';
-import { collection, doc, setDoc, getDoc, getDocs, query, where, orderBy, limit, deleteDoc } from 'firebase/firestore';
+import { collection, doc, setDoc, getDoc, getDocs, query, where, orderBy, limit, deleteDoc, writeBatch } from 'firebase/firestore';
+import { canDeletePost, diffSyncDocs, filterOwnedRecordsForSync, mergeProgressRows, FIRESTORE_QUERY_LIMITS } from '../lib/firestoreSync';
+import { computeProgressTransition } from '../lib/progressUtils';
+import { safeStorageGet, safeStorageRemove, safeStorageSet } from '../lib/storage';
+import { clampGoalTarget, createUniqueId } from '../lib/idAndMath';
+import { createNotificationRecord } from '../lib/notificationUtils';
+import { logger } from '../lib/logger';
 
 // Helper to recursively clean undefined values for Firestore
-const cleanUndefined = (obj: any): any => {
-  if (obj === null || obj === undefined) return null;
-  const newObj = { ...obj };
+const cleanUndefined = <T,>(obj: T): T => {
+  if (obj === null || obj === undefined || typeof obj !== 'object') return obj;
+  const newObj: Record<string, unknown> = { ...(obj as Record<string, unknown>) };
   Object.keys(newObj).forEach((key) => {
-    if (newObj[key] === undefined) {
+    const val = newObj[key];
+    if (val === undefined) {
       delete newObj[key];
-    } else if (newObj[key] !== null && typeof newObj[key] === 'object') {
-      if (Array.isArray(newObj[key])) {
-        newObj[key] = newObj[key].map((item: any) => 
-          item !== null && typeof item === 'object' ? cleanUndefined(item) : item
+    } else if (val !== null && typeof val === 'object') {
+      if (Array.isArray(val)) {
+        newObj[key] = val.map((item: unknown) =>
+          item !== null && typeof item === 'object'
+            ? cleanUndefined(item)
+            : item
         );
       } else {
-        newObj[key] = cleanUndefined(newObj[key]);
+        newObj[key] = cleanUndefined(val);
       }
     }
   });
-  return newObj;
+  return newObj as T;
 };
 
-// The four Firestore collections this app mirrors, and the state slices they come from.
-type SyncableState = {
-  books: Book[];
-  readingProgress: ReadingProgress[];
-  goals: ReadingGoal[];
-  posts: Post[];
-};
-
-// Doc id -> normalized payload, per collection name. Everything already stored
-// remotely, so the persist effect only writes what actually differs.
-type FirestoreSyncSnapshot = Record<string, Map<string, string>>;
-
-type SyncableDoc = Book | ReadingProgress | ReadingGoal | Post;
-
-// The feed is the only collection that grows without bound, so it is read
-// newest-first and capped. users/books/progress/goals stay complete: the feed,
-// book-details counts and profile browsing aggregate over every member.
-const FEED_POST_LIMIT = 200;
+const toFirestoreData = <T extends object>(obj: T): Record<string, unknown> =>
+  cleanUndefined({ ...obj }) as Record<string, unknown>;
 
 // Cross-user "recent reading activity" is bounded by date and row count.
 const RECENT_PROGRESS_WINDOW_DAYS = 90;
 const RECENT_PROGRESS_LIMIT = 50;
 
-const buildSyncDocs = (
-  state: SyncableState
-): Record<string, Array<{ id: string; data: SyncableDoc }>> => ({
-  books: state.books.map((b) => ({ id: b.id, data: b })),
-  progress: state.readingProgress.map((p) => ({ id: p.id, data: p })),
-  goals: state.goals.map((g) => ({ id: `${g.userId}_${g.year}`, data: g })),
-  posts: state.posts.map((p) => ({ id: p.id, data: p })),
-});
+interface SyncableState {
+  books: Book[];
+  readingProgress: ReadingProgress[];
+  goals: ReadingGoal[];
+  posts: Post[];
+  stories: Story[];
+  shelves: Shelf[];
+  buddyReads: BuddyRead[];
+  buddyMessages: BuddyMessage[];
+  notifications: Notification[];
+}
 
-const buildSyncHashes = (state: SyncableState): FirestoreSyncSnapshot => {
-  const hashes: FirestoreSyncSnapshot = {};
-  for (const [collectionName, docs] of Object.entries(buildSyncDocs(state))) {
-    const map = new Map<string, string>();
-    for (const d of docs) map.set(d.id, JSON.stringify(cleanUndefined(d.data)));
-    hashes[collectionName] = map;
-  }
-  return hashes;
+// Docs the signed-in user syncs, keyed by collection. Shared by the baseline
+// seeding and the outbound sync so both hash identical payloads.
+const buildSyncDocs = (userId: string, state: SyncableState) => {
+  const owned = filterOwnedRecordsForSync(userId, state);
+  const toDoc = <T extends { id: string }>(item: T) => ({ id: item.id, data: toFirestoreData(item) });
+  return {
+    books: state.books.map(toDoc),
+    progress: owned.readingProgress.map(toDoc),
+    goals: owned.goals.map((g) => ({ id: `${g.userId}_${g.year}`, data: toFirestoreData(g) })),
+    posts: owned.posts.map(toDoc),
+    stories: owned.stories.map(toDoc),
+    shelves: owned.shelves.map(toDoc),
+    buddyReads: owned.buddyReads.map(toDoc),
+    buddyMessages: owned.buddyMessages.map(toDoc),
+    notifications: owned.notifications.map(toDoc),
+  };
 };
 
 interface AppContextProps {
@@ -92,9 +96,6 @@ interface AppContextProps {
   loginWithGoogle: () => Promise<void>;
   logout: () => Promise<void>;
   updateProgress: (bookId: string, page: number, status: ReadingProgress['status'], rating?: number, note?: string) => void;
-  loadProgressForUser: (userId: string) => Promise<void>;
-  loadProgressForBooks: (bookIds: string[]) => Promise<void>;
-  loadRecentProgress: () => Promise<void>;
   addPost: (type: 'QUOTE' | 'THOUGHT' | 'PROGRESS_UPDATE' | 'PHOTO', content: string, bookId?: string, page?: number, rating?: number, imageUrl?: string) => void;
   deletePost: (postId: string) => void;
   likePost: (postId: string) => void;
@@ -116,11 +117,20 @@ interface AppContextProps {
   addBuddyMessage: (buddyReadId: string, content: string) => void;
   notifications: Notification[];
   unreadNotificationCount: number;
+  markNotificationRead: (notificationId: string) => void;
   markAllNotificationsRead: () => void;
   followUser: (targetUserId: string) => void;
   isFollowing: (targetUserId: string) => boolean;
+  loadProgressForUser: (userId: string) => Promise<void>;
+  loadProgressForBooks: (bookIds: string[]) => Promise<void>;
+  loadRecentProgress: () => Promise<void>;
   language: 'id' | 'en';
   setLanguage: (lang: 'id' | 'en') => void;
+  actionError: string | null;
+  clearActionError: () => void;
+  toast: { message: string; type: 'success' | 'error' | 'info' } | null;
+  showToast: (message: string, type?: 'success' | 'error' | 'info') => void;
+  clearToast: () => void;
 }
 
 const AppContext = createContext<AppContextProps | undefined>(undefined);
@@ -135,24 +145,47 @@ const GUEST_USER: User = {
 };
 
 export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children }) => {
-  // Members arrive from Firestore on sign-in; there are no built-in accounts.
   const [users, setUsers] = useState<User[]>([]);
   const [currentUser, setCurrentUser] = useState<User>(GUEST_USER);
   const [isLoggedIn, setIsLoggedIn] = useState(false);
   const [isLoaded, setIsLoaded] = useState(false);
   const [language, setLanguageState] = useState<'id' | 'en'>('id');
+  const [actionError, setActionError] = useState<string | null>(null);
+  const clearActionError = () => setActionError(null);
+  const [toast, setToast] = useState<{ message: string; type: 'success' | 'error' | 'info' } | null>(null);
+  const clearToast = () => setToast(null);
+  const showToast = (message: string, type: 'success' | 'error' | 'info' = 'info') => {
+    setToast({ message, type });
+  };
+
+  useEffect(() => {
+    if (!toast) return;
+    const timer = setTimeout(() => setToast(null), 3500);
+    return () => clearTimeout(timer);
+  }, [toast]);
 
   // Load language preference on load
   useEffect(() => {
-    const savedLang = localStorage.getItem('akra_language');
-    if (savedLang === 'id' || savedLang === 'en') {
-      setLanguageState(savedLang);
-    }
+    const timer = setTimeout(() => {
+      try {
+        const savedLang = typeof window !== 'undefined' ? localStorage.getItem('akra_language') : null;
+        if (savedLang === 'id' || savedLang === 'en') {
+          setLanguageState(savedLang);
+        }
+      } catch {
+        // Ignore storage access failures
+      }
+    }, 0);
+    return () => clearTimeout(timer);
   }, []);
 
   const setLanguage = (lang: 'id' | 'en') => {
     setLanguageState(lang);
-    localStorage.setItem('akra_language', lang);
+    try {
+      if (typeof window !== 'undefined') localStorage.setItem('akra_language', lang);
+    } catch {
+      // Ignore storage access failures
+    }
   };
   
   // Browsing Profiles state
@@ -164,12 +197,6 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   const [selectedBookSuggestion, setSelectedBookSuggestion] = useState<Book | null>(null);
   const [selectedBook, setSelectedBook] = useState<Book | null>(null);
   const [previousTab, setPreviousTab] = useState<string>('books');
-
-  const viewBookDetails = (book: Book) => {
-    setPreviousTab(currentTab === 'book-details' ? previousTab : currentTab);
-    setSelectedBook(book);
-    setCurrentTab('book-details');
-  };
 
   // Core App states
   const [books, setBooks] = useState<Book[]>([]);
@@ -183,28 +210,348 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   const [buddyMessages, setBuddyMessages] = useState<BuddyMessage[]>([]);
   const [notifications, setNotifications] = useState<Notification[]>([]);
 
-  // Baseline of the last payload written per Firestore doc, scoped to the user
-  // it was read for. Reset whenever the signed-in user changes.
-  const firestoreSyncRef = useRef<{ userId: string; docs: FirestoreSyncSnapshot }>({
+  // Payload last written (or read) per Firestore doc, scoped to the user it
+  // belongs to.
+  const firestoreSyncRef = useRef<{ userId: string; docs: Record<string, Map<string, string>> }>({
     userId: '',
     docs: {},
   });
 
-  // Progress rows already fetched, keyed by the scope that fetched them, so
-  // revisiting a profile or a book does not query again.
+  // Progress scopes already fetched, so revisiting a profile or book does not
+  // query again.
   const progressScopesRef = useRef<Set<string>>(new Set());
+
+  const viewBookDetails = (book: Book) => {
+    setPreviousTab(currentTab === 'book-details' ? previousTab : currentTab);
+    setSelectedBook(book);
+    setCurrentTab('book-details');
+    if (typeof window !== 'undefined') {
+      const url = new URL(window.location.href);
+      url.searchParams.set('book', book.id);
+      url.searchParams.set('title', book.title);
+      url.searchParams.set('author', book.author);
+      window.history.replaceState({}, '', url.toString());
+    }
+  };
+
+  useEffect(() => {
+    if (!isLoaded || typeof window === 'undefined') return;
+    const searchParams = new URLSearchParams(window.location.search);
+    const sharedBookId = searchParams.get('book');
+    if (!sharedBookId) return;
+    const matched = books.find((b) => b.id === sharedBookId);
+    const sharedBook: Book = matched || {
+      id: sharedBookId,
+      title: searchParams.get('title') || 'Buku Pilihan',
+      author: searchParams.get('author') || 'Penulis',
+      coverImage: 'https://images.unsplash.com/photo-1543002588-bfa74002ed7e?auto=format&fit=crop&w=300&q=80',
+      totalPages: 200,
+    };
+    const timer = setTimeout(() => {
+      setSelectedBook(sharedBook);
+      setCurrentTab('book-details');
+    }, 0);
+    return () => clearTimeout(timer);
+  }, [isLoaded]);
+
+  // 3. Per-slice LocalStorage persistence (avoids re-serializing all 10 keys on unrelated updates)
+  useEffect(() => {
+    if (!isLoaded || currentUser.id === 'guest') return;
+    safeStorageSet(`akra_${currentUser.id}_books`, books);
+  }, [books, currentUser.id, isLoaded]);
+
+  useEffect(() => {
+    if (!isLoaded || currentUser.id === 'guest') return;
+    safeStorageSet(`akra_${currentUser.id}_progress`, readingProgress);
+  }, [readingProgress, currentUser.id, isLoaded]);
+
+  useEffect(() => {
+    if (!isLoaded || currentUser.id === 'guest') return;
+    safeStorageSet(`akra_${currentUser.id}_posts`, posts);
+  }, [posts, currentUser.id, isLoaded]);
+
+  useEffect(() => {
+    if (!isLoaded || currentUser.id === 'guest') return;
+    safeStorageSet(`akra_${currentUser.id}_goals`, goals);
+  }, [goals, currentUser.id, isLoaded]);
+
+  useEffect(() => {
+    if (!isLoaded || currentUser.id === 'guest') return;
+    safeStorageSet(`akra_${currentUser.id}_stories`, stories);
+  }, [stories, currentUser.id, isLoaded]);
+
+  useEffect(() => {
+    if (!isLoaded || currentUser.id === 'guest') return;
+    safeStorageSet(`akra_${currentUser.id}_saved_bookmarks`, savedPostIds);
+  }, [savedPostIds, currentUser.id, isLoaded]);
+
+  useEffect(() => {
+    if (!isLoaded || currentUser.id === 'guest') return;
+    safeStorageSet(`akra_${currentUser.id}_shelves`, shelves);
+  }, [shelves, currentUser.id, isLoaded]);
+
+  useEffect(() => {
+    if (!isLoaded || currentUser.id === 'guest') return;
+    safeStorageSet(`akra_${currentUser.id}_buddy_reads`, buddyReads);
+  }, [buddyReads, currentUser.id, isLoaded]);
+
+  useEffect(() => {
+    if (!isLoaded || currentUser.id === 'guest') return;
+    safeStorageSet(`akra_${currentUser.id}_buddy_messages`, buddyMessages);
+  }, [buddyMessages, currentUser.id, isLoaded]);
+
+  useEffect(() => {
+    if (!isLoaded || currentUser.id === 'guest') return;
+    safeStorageSet(`akra_${currentUser.id}_notifications`, notifications);
+  }, [notifications, currentUser.id, isLoaded]);
+
+  // Sync from Firestore
+  const syncDataFromFirestore = async (userId: string, userObj: User) => {
+    const firestoreDb = db;
+    if (!firestoreDb) return;
+    try {
+      // 1. Fetch Logged In User Profile from Firestore
+      const userDocRef = doc(firestoreDb, 'users', userId);
+      const userDocSnap = await getDoc(userDocRef);
+      let finalUser = userObj;
+      if (userDocSnap.exists()) {
+        finalUser = userDocSnap.data() as User;
+        setCurrentUser(finalUser);
+      } else {
+        // First time logging in, save the profile
+        await setDoc(userDocRef, toFirestoreData(userObj));
+        setCurrentUser(userObj);
+      }
+      setIsLoggedIn(true);
+
+      const booksQuery = query(collection(firestoreDb, 'books'), limit(FIRESTORE_QUERY_LIMITS.books));
+      const usersQuery = query(collection(firestoreDb, 'users'), limit(FIRESTORE_QUERY_LIMITS.users));
+      // Only the signed-in member's rows; others load per user, per book or by recency.
+      const progressQuery = query(collection(firestoreDb, 'progress'), where('userId', '==', userId));
+      const goalsQuery = query(
+        collection(firestoreDb, 'goals'),
+        where('userId', '==', userId),
+        limit(FIRESTORE_QUERY_LIMITS.goals)
+      );
+      const postsQuery = query(
+        collection(firestoreDb, 'posts'),
+        orderBy('createdAt', 'desc'),
+        limit(FIRESTORE_QUERY_LIMITS.posts)
+      );
+      const storiesQuery = query(collection(firestoreDb, 'stories'), limit(FIRESTORE_QUERY_LIMITS.stories));
+      const shelvesQuery = query(collection(firestoreDb, 'shelves'), limit(FIRESTORE_QUERY_LIMITS.shelves));
+      const buddyReadsQuery = query(
+        collection(firestoreDb, 'buddyReads'),
+        where('userIds', 'array-contains', userId),
+        limit(FIRESTORE_QUERY_LIMITS.buddyReads)
+      );
+      const buddyMessagesQuery = query(
+        collection(firestoreDb, 'buddyMessages'),
+        limit(FIRESTORE_QUERY_LIMITS.buddyMessages)
+      );
+      const notificationsQuery = query(
+        collection(firestoreDb, 'notifications'),
+        where('userId', '==', userId),
+        limit(FIRESTORE_QUERY_LIMITS.notifications)
+      );
+
+      const [
+        booksSnap,
+        usersSnap,
+        progressSnap,
+        goalsSnap,
+        postsSnap,
+        storiesSnap,
+        shelvesSnap,
+        buddyReadsSnap,
+        buddyMessagesSnap,
+        notificationsSnap,
+      ] = await Promise.all([
+        getDocs(booksQuery),
+        getDocs(usersQuery),
+        getDocs(progressQuery),
+        getDocs(goalsQuery),
+        getDocs(postsQuery),
+        getDocs(storiesQuery),
+        getDocs(shelvesQuery),
+        getDocs(buddyReadsQuery),
+        getDocs(buddyMessagesQuery),
+        getDocs(notificationsQuery),
+      ]);
+
+      const booksList: Book[] = [];
+      booksSnap.forEach((docSnap) => {
+        booksList.push(docSnap.data() as Book);
+      });
+      setBooks(booksList);
+
+      const usersList: User[] = [];
+      usersSnap.forEach((docSnap) => {
+        usersList.push(docSnap.data() as User);
+      });
+      setUsers(usersList);
+
+      const progressList: ReadingProgress[] = [];
+      progressSnap.forEach((docSnap) => {
+        progressList.push(docSnap.data() as ReadingProgress);
+      });
+      // Keep other members' rows that were loaded while this read was in flight.
+      setReadingProgress((prev) => [...prev.filter((p) => p.userId !== userId), ...progressList]);
+      progressScopesRef.current.add(`user:${userId}`);
+
+      const goalsList: ReadingGoal[] = [];
+      goalsSnap.forEach((docSnap) => {
+        goalsList.push(docSnap.data() as ReadingGoal);
+      });
+      setGoals(goalsList);
+
+      const postsList: Post[] = [];
+      postsSnap.forEach((docSnap) => {
+        postsList.push(docSnap.data() as Post);
+      });
+      setPosts(postsList);
+
+      const storiesList: Story[] = [];
+      storiesSnap.forEach((docSnap) => {
+        storiesList.push(docSnap.data() as Story);
+      });
+      setStories(storiesList);
+
+      const shelvesList: Shelf[] = [];
+      shelvesSnap.forEach((docSnap) => {
+        shelvesList.push(docSnap.data() as Shelf);
+      });
+      setShelves(shelvesList);
+
+      const buddyReadsList: BuddyRead[] = [];
+      buddyReadsSnap.forEach((docSnap) => {
+        buddyReadsList.push(docSnap.data() as BuddyRead);
+      });
+      setBuddyReads(buddyReadsList);
+
+      const buddyMessagesList: BuddyMessage[] = [];
+      buddyMessagesSnap.forEach((docSnap) => {
+        buddyMessagesList.push(docSnap.data() as BuddyMessage);
+      });
+      setBuddyMessages(buddyMessagesList);
+
+      const notificationsList: Notification[] = [];
+      notificationsSnap.forEach((docSnap) => {
+        notificationsList.push(docSnap.data() as Notification);
+      });
+      setNotifications(notificationsList);
+
+      // All of the above is already stored remotely: record it as the sync
+      // baseline so the outbound sync does not echo it back.
+      const fetchedDocs = buildSyncDocs(userId, {
+        books: booksList,
+        readingProgress: progressList,
+        goals: goalsList,
+        posts: postsList,
+        stories: storiesList,
+        shelves: shelvesList,
+        buddyReads: buddyReadsList,
+        buddyMessages: buddyMessagesList,
+        notifications: notificationsList,
+      });
+      const baseline: Record<string, Map<string, string>> = {};
+      for (const [name, docs] of Object.entries(fetchedDocs)) {
+        baseline[name] = diffSyncDocs(undefined, docs).next;
+      }
+      firestoreSyncRef.current = { userId, docs: baseline };
+    } catch (e) {
+      logger.warn('firestore.inbound_sync_fallback', { error: e });
+      const prefix = `akra_${userId}_`;
+      setBooks(safeStorageGet<Book[]>(`${prefix}books`, []));
+      setReadingProgress(safeStorageGet<ReadingProgress[]>(`${prefix}progress`, []));
+      setGoals(safeStorageGet<ReadingGoal[]>(`${prefix}goals`, []));
+      setPosts(safeStorageGet<Post[]>(`${prefix}posts`, []));
+      setStories(safeStorageGet<Story[]>(`${prefix}stories`, []));
+      setSavedPostIds(safeStorageGet<string[]>(`${prefix}saved_bookmarks`, []));
+      setShelves(safeStorageGet<Shelf[]>(`${prefix}shelves`, []));
+      setBuddyReads(safeStorageGet<BuddyRead[]>(`${prefix}buddy_reads`, []));
+      setBuddyMessages(safeStorageGet<BuddyMessage[]>(`${prefix}buddy_messages`, []));
+      setNotifications(safeStorageGet<Notification[]>(`${prefix}notifications`, []));
+    }
+  };
+
+  // Sync to Firestore via chunked writeBatch: only the current user's owned
+  // documents whose payload changed since the last sync.
+  const syncDataToFirestore = async () => {
+    const firestoreDb = db;
+    if (isDemoMode || !firestoreDb || currentUser.id === 'guest') return;
+
+    // A different account owns a different baseline.
+    if (firestoreSyncRef.current.userId !== currentUser.id) {
+      firestoreSyncRef.current = { userId: currentUser.id, docs: {} };
+    }
+    const synced = firestoreSyncRef.current.docs;
+
+    // Record every new baseline before the first await, so an overlapping run
+    // neither writes a doc twice nor overwrites it with this older snapshot.
+    const pending = Object.entries(
+      buildSyncDocs(currentUser.id, {
+        books,
+        readingProgress,
+        goals,
+        posts,
+        stories,
+        shelves,
+        buddyReads,
+        buddyMessages,
+        notifications,
+      })
+    ).map(([name, docs]) => {
+      const { changed, next } = diffSyncDocs(synced[name], docs);
+      synced[name] = next;
+      return { name, changed, next };
+    });
+
+    const CHUNK_SIZE = 450;
+    for (const { name, changed, next } of pending) {
+      let committed = 0;
+      try {
+        while (committed < changed.length) {
+          const chunk = changed.slice(committed, committed + CHUNK_SIZE);
+          const batch = writeBatch(firestoreDb);
+          for (const entry of chunk) {
+            batch.set(doc(firestoreDb, name, entry.id), entry.data);
+          }
+          await batch.commit();
+          committed += chunk.length;
+        }
+      } catch (e) {
+        // Forget the uncommitted docs so the next state change retries them,
+        // including in a newer baseline that still holds the same payload.
+        for (const { id } of changed.slice(committed)) {
+          const failedHash = next.get(id);
+          next.delete(id);
+          if (synced[name].get(id) === failedHash) synced[name].delete(id);
+        }
+        logger.error('firestore.outbound_sync_failed', { error: e, collection: name });
+      }
+    }
+  };
 
   // 1. Listen to Real Firebase Auth (if not demo mode)
   useEffect(() => {
     if (isDemoMode) {
-      // Load user session from LocalStorage
-      const savedUser = localStorage.getItem('akra_current_user');
-      if (savedUser) {
-        setCurrentUser(JSON.parse(savedUser));
-        setIsLoggedIn(true);
-      }
-      setIsLoaded(true);
-      return;
+      const timer = setTimeout(() => {
+        const parsed = safeStorageGet<User | null>('akra_current_user', null);
+        if (parsed && typeof parsed === 'object' && parsed.id) {
+          setCurrentUser(parsed);
+          setIsLoggedIn(true);
+        }
+        setIsLoaded(true);
+      }, 0);
+      return () => clearTimeout(timer);
+    }
+
+    if (!auth) {
+      const timer = setTimeout(() => {
+        setIsLoaded(true);
+      }, 0);
+      return () => clearTimeout(timer);
     }
 
     const unsubscribe = onAuthStateChanged(auth, async (firebaseUser) => {
@@ -235,224 +582,118 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
   // 2. Load User Specific LocalStorage Data (Demo Mode & Fallback)
   useEffect(() => {
-    if (!isLoaded || currentUser.id === 'guest') return;
+    if (!isLoaded || currentUser.id === 'guest' || !isDemoMode) return;
 
-    if (isDemoMode) {
+    const timer = setTimeout(() => {
       const prefix = `akra_${currentUser.id}_`;
-      // Mirrors the keys written by the persist effect below, so a demo session
-      // reloads exactly what it saved.
-      const readStored = <T,>(key: string): T[] => {
-        const stored = localStorage.getItem(`${prefix}${key}`);
-        return stored ? (JSON.parse(stored) as T[]) : [];
-      };
+      const savedBooks = safeStorageGet<Book[]>(`${prefix}books`, []);
+      setBooks(Array.isArray(savedBooks) ? savedBooks : []);
 
-      setBooks(readStored<Book>('books'));
-      setReadingProgress(readStored<ReadingProgress>('progress'));
-      setPosts(readStored<Post>('posts'));
-      setGoals(readStored<ReadingGoal>('goals'));
-      setStories(readStored<Story>('stories'));
-      setSavedPostIds(readStored<string>('saved_bookmarks'));
-      setShelves(readStored<Shelf>('shelves'));
-      setBuddyReads(readStored<BuddyRead>('buddy_reads'));
-      setBuddyMessages(readStored<BuddyMessage>('buddy_messages'));
-      setNotifications(readStored<Notification>('notifications'));
-    }
+      const savedProgress = safeStorageGet<ReadingProgress[]>(`${prefix}progress`, []);
+      setReadingProgress(
+        Array.isArray(savedProgress)
+          ? savedProgress.filter((p) => !p.userId.startsWith('user_'))
+          : []
+      );
+
+      const savedPosts = safeStorageGet<Post[]>(`${prefix}posts`, []);
+      setPosts(
+        Array.isArray(savedPosts)
+          ? savedPosts.filter(
+              (p) =>
+                !(
+                  p.userId.startsWith('user_') ||
+                  ['Rachel Amanda', 'Dimas Aditya', 'Aditya Wibowo', 'Siti Rahma', 'Budi Santoso'].includes(p.userDisplayName) ||
+                  p.content.includes("Kita tidak bisa mengendalikan hal eksternal") ||
+                  p.content.includes("fiksi bersama")
+                )
+            )
+          : []
+      );
+
+      const savedGoals = safeStorageGet<ReadingGoal[]>(`${prefix}goals`, []);
+      setGoals(
+        Array.isArray(savedGoals)
+          ? savedGoals.filter((g) => !g.userId.startsWith('user_'))
+          : []
+      );
+
+      const savedStories = safeStorageGet<Story[]>(`${prefix}stories`, []);
+      setStories(
+        Array.isArray(savedStories)
+          ? savedStories.filter((s) => !s.userId.startsWith('user_'))
+          : []
+      );
+
+      const savedBookmarks = safeStorageGet<string[]>(`${prefix}saved_bookmarks`, []);
+      setSavedPostIds(Array.isArray(savedBookmarks) ? savedBookmarks : []);
+
+      const savedShelves = safeStorageGet<Shelf[]>(`${prefix}shelves`, []);
+      setShelves(Array.isArray(savedShelves) ? savedShelves : []);
+
+      const savedBuddyReads = safeStorageGet<BuddyRead[]>(`${prefix}buddy_reads`, []);
+      setBuddyReads(Array.isArray(savedBuddyReads) ? savedBuddyReads : []);
+
+      const savedBuddyMessages = safeStorageGet<BuddyMessage[]>(`${prefix}buddy_messages`, []);
+      setBuddyMessages(Array.isArray(savedBuddyMessages) ? savedBuddyMessages : []);
+
+      const savedNotifications = safeStorageGet<Notification[]>(`${prefix}notifications`, []);
+      setNotifications(Array.isArray(savedNotifications) ? savedNotifications : []);
+    }, 0);
+
+    return () => clearTimeout(timer);
   }, [currentUser, isLoaded]);
 
-  // 3. Save User Specific Data when state changes (Always mirror to LocalStorage, sync to Firestore if real)
+  // Debounced Firestore batch sync for synced collections
   useEffect(() => {
-    if (!isLoaded || currentUser.id === 'guest') return;
-
-    const prefix = `akra_${currentUser.id}_`;
-    localStorage.setItem(`${prefix}books`, JSON.stringify(books));
-    localStorage.setItem(`${prefix}progress`, JSON.stringify(readingProgress));
-    localStorage.setItem(`${prefix}posts`, JSON.stringify(posts));
-    localStorage.setItem(`${prefix}goals`, JSON.stringify(goals));
-    localStorage.setItem(`${prefix}stories`, JSON.stringify(stories));
-    localStorage.setItem(`${prefix}saved_bookmarks`, JSON.stringify(savedPostIds));
-    localStorage.setItem(`${prefix}shelves`, JSON.stringify(shelves));
-    localStorage.setItem(`${prefix}buddy_reads`, JSON.stringify(buddyReads));
-    localStorage.setItem(`${prefix}buddy_messages`, JSON.stringify(buddyMessages));
-    localStorage.setItem(`${prefix}notifications`, JSON.stringify(notifications));
-
-    if (!isDemoMode) {
-      syncDataToFirestore({ books, readingProgress, goals, posts });
-    }
-  }, [books, readingProgress, posts, goals, stories, savedPostIds, shelves, buddyReads, buddyMessages, notifications, currentUser, isLoaded]);
-
-  // Sync from Firestore
-  const syncDataFromFirestore = async (userId: string, userObj: User) => {
-    try {
-      // 1. Fetch Logged In User Profile from Firestore
-      const userDocRef = doc(db, 'users', userId);
-      const userDocSnap = await getDoc(userDocRef);
-      let finalUser = userObj;
-      if (userDocSnap.exists()) {
-        finalUser = userDocSnap.data() as User;
-        setCurrentUser(finalUser);
-      } else {
-        // First time logging in, save the profile
-        await setDoc(userDocRef, cleanUndefined(userObj));
-        setCurrentUser(userObj);
-      }
-      setIsLoggedIn(true);
-
-      // Shared, cross-member collections: the feed, the book catalog, the
-      // book-details social counts and profile browsing all read other members'
-      // documents, so they cannot be narrowed by userId. Read them together
-      // instead of one round trip at a time, and cap the feed.
-      const [booksSnap, usersSnap, progressSnap, goalsSnap, postsSnap] = await Promise.all([
-        getDocs(collection(db, 'books')),
-        getDocs(collection(db, 'users')),
-        // Only the signed-in member's rows; others load per user or per book.
-        getDocs(query(collection(db, 'progress'), where('userId', '==', userId))),
-        getDocs(collection(db, 'goals')),
-        getDocs(query(collection(db, 'posts'), orderBy('createdAt', 'desc'), limit(FEED_POST_LIMIT))),
-      ]);
-
-      const booksList = booksSnap.docs.map((snap) => snap.data() as Book);
-      const usersList = usersSnap.docs.map((snap) => snap.data() as User);
-      const progressList = progressSnap.docs.map((snap) => snap.data() as ReadingProgress);
-      const goalsList = goalsSnap.docs.map((snap) => snap.data() as ReadingGoal);
-      const postsList = postsSnap.docs.map((snap) => snap.data() as Post);
-
-      setBooks(booksList);
-      setUsers(usersList);
-      setReadingProgress(progressList);
-      setGoals(goalsList);
-      setPosts(postsList);
-
-      // Other members' rows are fetched on demand, so start from this scope.
-      progressScopesRef.current = new Set([`user:${userId}`]);
-
-      // Everything above is already stored remotely: record it as the sync
-      // baseline so the persist effect does not echo the whole collection back.
-      firestoreSyncRef.current = {
-        userId,
-        docs: buildSyncHashes({
-          books: booksList,
-          readingProgress: progressList,
-          goals: goalsList,
-          posts: postsList,
-        }),
-      };
-    } catch (e) {
-      console.warn("Gagal sinkronisasi data masuk dari Firestore, beralih ke LocalStorage:", e);
-      const prefix = `akra_${userId}_`;
-      const savedBooks = localStorage.getItem(`${prefix}books`);
-      const savedProgress = localStorage.getItem(`${prefix}progress`);
-      const savedPosts = localStorage.getItem(`${prefix}posts`);
-      const savedGoals = localStorage.getItem(`${prefix}goals`);
-      const savedStories = localStorage.getItem(`${prefix}stories`);
-      const savedBookmarks = localStorage.getItem(`${prefix}saved_bookmarks`);
-      const savedShelves = localStorage.getItem(`${prefix}shelves`);
-      const savedBuddyReads = localStorage.getItem(`${prefix}buddy_reads`);
-      const savedBuddyMessages = localStorage.getItem(`${prefix}buddy_messages`);
-      const savedNotifications = localStorage.getItem(`${prefix}notifications`);
-
-      if (savedBooks) setBooks(JSON.parse(savedBooks));
-      if (savedProgress) setReadingProgress(JSON.parse(savedProgress));
-      if (savedGoals) setGoals(JSON.parse(savedGoals));
-      if (savedPosts) setPosts(JSON.parse(savedPosts));
-      if (savedStories) setStories(JSON.parse(savedStories));
-      if (savedBookmarks) setSavedPostIds(JSON.parse(savedBookmarks));
-      if (savedShelves) setShelves(JSON.parse(savedShelves));
-      if (savedBuddyReads) setBuddyReads(JSON.parse(savedBuddyReads));
-      if (savedBuddyMessages) setBuddyMessages(JSON.parse(savedBuddyMessages));
-      if (savedNotifications) setNotifications(JSON.parse(savedNotifications));
-    }
-  };
-
-  // Sync to Firestore — writes only the docs whose payload changed since the
-  // last sync. Unrelated state changes (likes, language, stories, ...) become
-  // no-ops instead of rewriting every collection.
-  const syncDataToFirestore = async (state: SyncableState) => {
-    if (isDemoMode || currentUser.id === 'guest') return;
-
-    // A different account owns a different baseline.
-    if (firestoreSyncRef.current.userId !== currentUser.id) {
-      firestoreSyncRef.current = { userId: currentUser.id, docs: {} };
-    }
-    const synced = firestoreSyncRef.current.docs;
-
-    try {
-      for (const [collectionName, docs] of Object.entries(buildSyncDocs(state))) {
-        const previous = synced[collectionName] ?? new Map<string, string>();
-        const next = new Map<string, string>();
-        const changedIds: string[] = [];
-        const writes: Array<Promise<unknown>> = [];
-
-        for (const d of docs) {
-          const payload = cleanUndefined(d.data);
-          const hash = JSON.stringify(payload);
-          next.set(d.id, hash);
-          if (previous.get(d.id) !== hash) {
-            changedIds.push(d.id);
-            writes.push(setDoc(doc(db, collectionName, d.id), payload));
-          }
-        }
-
-        // Record the new baseline before awaiting, so overlapping state changes
-        // do not schedule the same document twice.
-        synced[collectionName] = next;
-        if (writes.length === 0) continue;
-
-        try {
-          await Promise.all(writes);
-        } catch (writeError) {
-          // Forget the failed docs so the next state change retries them.
-          for (const id of changedIds) next.delete(id);
-          throw writeError;
-        }
-      }
-    } catch (e) {
-      console.error("Gagal sinkronisasi data keluar ke Firestore:", e);
-    }
-  };
+    if (!isLoaded || currentUser.id === 'guest' || isDemoMode || !db) return;
+    const timer = setTimeout(() => {
+      void syncDataToFirestore();
+    }, 400);
+    return () => clearTimeout(timer);
+  }, [books, readingProgress, posts, goals, stories, shelves, buddyReads, buddyMessages, notifications, currentUser.id, isLoaded]);
 
   // Progress is never read as a whole collection. Rows are fetched for the
-  // signed-in member, for the book being viewed, or for recent activity.
+  // signed-in member, a browsed profile, a viewed book, or recent activity.
   const mergeProgress = useCallback((rows: ReadingProgress[]) => {
-    if (rows.length === 0) return;
-    setReadingProgress((prev) => {
-      const byId = new Map(prev.map((row) => [row.id, row]));
-      for (const row of rows) byId.set(row.id, row);
-      return [...byId.values()];
-    });
-  }, []);
+    setReadingProgress((prev) => mergeProgressRows(prev, rows, currentUser.id));
+  }, [currentUser.id]);
 
   const loadProgressForUser = useCallback(async (targetUserId: string) => {
-    if (isDemoMode || currentUser.id === 'guest') return;
+    const firestoreDb = db;
+    if (isDemoMode || !firestoreDb || currentUser.id === 'guest') return;
     const key = `user:${targetUserId}`;
     if (progressScopesRef.current.has(key)) return;
     progressScopesRef.current.add(key);
     try {
-      const snap = await getDocs(query(collection(db, 'progress'), where('userId', '==', targetUserId)));
+      const snap = await getDocs(query(collection(firestoreDb, 'progress'), where('userId', '==', targetUserId)));
       mergeProgress(snap.docs.map((row) => row.data() as ReadingProgress));
     } catch (e) {
       progressScopesRef.current.delete(key);
-      console.warn("Gagal memuat progres pengguna:", e);
+      logger.warn('firestore.progress_load_failed', { error: e, scope: 'user' });
     }
   }, [currentUser.id, mergeProgress]);
 
   const loadProgressForBooks = useCallback(async (bookIds: string[]) => {
-    if (isDemoMode || currentUser.id === 'guest' || bookIds.length === 0) return;
+    const firestoreDb = db;
+    if (isDemoMode || !firestoreDb || currentUser.id === 'guest' || bookIds.length === 0) return;
     // Firestore caps `in` at 30 values; library copies of one title rarely exceed it.
     const ids = bookIds.slice(0, 30);
     const key = `books:${[...ids].sort().join(',')}`;
     if (progressScopesRef.current.has(key)) return;
     progressScopesRef.current.add(key);
     try {
-      const snap = await getDocs(query(collection(db, 'progress'), where('bookId', 'in', ids)));
+      const snap = await getDocs(query(collection(firestoreDb, 'progress'), where('bookId', 'in', ids)));
       mergeProgress(snap.docs.map((row) => row.data() as ReadingProgress));
     } catch (e) {
       progressScopesRef.current.delete(key);
-      console.warn("Gagal memuat progres buku:", e);
+      logger.warn('firestore.progress_load_failed', { error: e, scope: 'books' });
     }
   }, [currentUser.id, mergeProgress]);
 
   const loadRecentProgress = useCallback(async () => {
-    if (isDemoMode || currentUser.id === 'guest') return;
+    const firestoreDb = db;
+    if (isDemoMode || !firestoreDb || currentUser.id === 'guest') return;
     const key = 'recent';
     if (progressScopesRef.current.has(key)) return;
     progressScopesRef.current.add(key);
@@ -460,16 +701,16 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       const since = new Date(Date.now() - RECENT_PROGRESS_WINDOW_DAYS * 24 * 60 * 60 * 1000).toISOString();
       const snap = await getDocs(
         query(
-          collection(db, 'progress'),
+          collection(firestoreDb, 'progress'),
           where('updatedAt', '>=', since),
           orderBy('updatedAt', 'desc'),
-          limit(RECENT_PROGRESS_LIMIT),
-        ),
+          limit(RECENT_PROGRESS_LIMIT)
+        )
       );
       mergeProgress(snap.docs.map((row) => row.data() as ReadingProgress));
     } catch (e) {
       progressScopesRef.current.delete(key);
-      console.warn("Gagal memuat aktivitas baca terbaru:", e);
+      logger.warn('firestore.progress_load_failed', { error: e, scope: 'recent' });
     }
   }, [currentUser.id, mergeProgress]);
 
@@ -486,12 +727,20 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       };
       setCurrentUser(loggedUser);
       setIsLoggedIn(true);
-      localStorage.setItem('akra_current_user', JSON.stringify(loggedUser));
+      safeStorageSet('akra_current_user', loggedUser);
     } else {
+      if (!auth) {
+        const msg = firebaseConfigError || 'Firebase Auth belum dikonfigurasi.';
+        setActionError(msg);
+        throw new Error(msg);
+      }
       try {
+        setActionError(null);
         await signInWithGoogleReal();
       } catch (err) {
-        console.error("Gagal Login Google riil:", err);
+        logger.error('auth.google_signin_failed', { error: err });
+        setActionError('Gagal masuk dengan Google. Silakan coba lagi.');
+        throw err;
       }
     }
   };
@@ -500,17 +749,38 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     if (isDemoMode) {
       setCurrentUser(GUEST_USER);
       setIsLoggedIn(false);
-      localStorage.removeItem('akra_current_user');
+      safeStorageRemove('akra_current_user');
       setViewedUser(null);
       setReadingProgress([]);
       setPosts([]);
       setGoals([]);
-    } else {
+    } else if (auth) {
       try {
         await signOut(auth);
       } catch (err) {
-        console.error("Gagal Logout riil:", err);
+        logger.error('auth.google_signout_failed', { error: err });
+        setActionError('Gagal keluar dari akun. Silakan coba lagi.');
       }
+    }
+  };
+
+  const emitNotification = (
+    recipientUserId: string,
+    type: Notification['type'],
+    message: string,
+    extra: { postId?: string; bookTitle?: string } = {}
+  ) => {
+    const draft = createNotificationRecord({
+      recipientUserId,
+      actor: currentUser,
+      type,
+      message,
+      postId: extra.postId,
+      bookTitle: extra.bookTitle,
+      id: createUniqueId('notif'),
+    });
+    if (draft) {
+      setNotifications((prev) => [draft, ...prev]);
     }
   };
 
@@ -518,57 +788,35 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   const updateProgress = (bookId: string, page: number, status: ReadingProgress['status'], rating?: number, note?: string) => {
     if (currentUser.id === 'guest') return;
 
-    let finalStatus = status;
-    let finalPage = page;
+    const { nextProgressList, finalPage, finalStatus, didNewlyComplete } =
+      computeProgressTransition({
+        prevProgress: readingProgress,
+        books,
+        userId: currentUser.id,
+        bookId,
+        page,
+        status,
+        rating,
+        idFactory: () => createUniqueId('p'),
+      });
 
-    setReadingProgress((prev) => {
-      const existingIdx = prev.findIndex((p) => p.userId === currentUser.id && p.bookId === bookId);
-      const book = books.find((b) => b.id === bookId);
-      const limitPage = book ? book.totalPages : page;
-      
-      finalStatus = status === 'COMPLETED' || page >= limitPage ? 'COMPLETED' : status;
-      finalPage = finalStatus === 'COMPLETED' ? limitPage : Math.max(0, Math.min(page, limitPage));
+    setReadingProgress(nextProgressList);
 
-      let newProgress = [...prev];
-      if (existingIdx > -1) {
-        newProgress[existingIdx] = {
-          ...newProgress[existingIdx],
-          currentPage: finalPage,
-          status: finalStatus,
-          rating: rating !== undefined ? rating : newProgress[existingIdx].rating,
-          updatedAt: new Date().toISOString(),
-        };
-      } else {
-        newProgress.push({
-          id: `p_${Date.now()}`,
-          userId: currentUser.id,
-          bookId,
-          currentPage: finalPage,
-          status: finalStatus,
-          rating,
-          updatedAt: new Date().toISOString(),
-        });
-      }
-
-      // If completed, update goals count
-      if (finalStatus === 'COMPLETED' && (existingIdx === -1 || prev[existingIdx].status !== 'COMPLETED')) {
-        updateGoalCompletedCount(1);
-      }
-
-      return newProgress;
-    });
+    if (didNewlyComplete) {
+      updateGoalCompletedCount(1);
+    }
 
     // Automatically create a post for progress update or completion
     const targetBook = books.find((b) => b.id === bookId);
     if (targetBook) {
-      let displayStatus = finalStatus === 'COMPLETED' 
-        ? `Telah menyelesaikan membaca buku "${targetBook.title}"! 🎉` 
+      let displayStatus = finalStatus === 'COMPLETED'
+        ? `Telah menyelesaikan membaca buku "${targetBook.title}"! 🎉`
         : `Mencapai halaman ${finalPage} dari ${targetBook.totalPages} untuk buku "${targetBook.title}"`;
-      
+
       if (note && note.trim()) {
         displayStatus = `"${note.trim()}" — Catatan progres buku "${targetBook.title}" (Hal ${finalPage}/${targetBook.totalPages})`;
       }
-      
+
       addPost(
         'PROGRESS_UPDATE',
         displayStatus,
@@ -576,6 +824,24 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         finalPage,
         rating
       );
+
+      // Notify Buddy Read partners on reading progress / completion
+      for (const br of buddyReads) {
+        if (br.bookId === bookId && br.userIds.includes(currentUser.id)) {
+          for (const partnerId of br.userIds) {
+            if (partnerId !== currentUser.id) {
+              emitNotification(
+                partnerId,
+                finalStatus === 'COMPLETED' ? 'COMPLETED' : 'PROGRESS',
+                finalStatus === 'COMPLETED'
+                  ? `menyelesaikan "${targetBook.title}".`
+                  : `membaca hingga halaman ${finalPage} di "${targetBook.title}".`,
+                { bookTitle: targetBook.title }
+              );
+            }
+          }
+        }
+      }
     }
   };
 
@@ -598,7 +864,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
     const book = books.find((b) => b.id === bookId);
     const newPost: Post = {
-      id: `post_${Date.now()}`,
+      id: createUniqueId('post'),
       userId: currentUser.id,
       userDisplayName: currentUser.displayName,
       userAvatar: currentUser.avatar,
@@ -619,18 +885,25 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   };
 
   const deletePost = async (postId: string) => {
+    const targetPost = posts.find((p) => p.id === postId);
+    if (!canDeletePost(targetPost, currentUser.id)) return;
+
     setPosts((prev) => prev.filter((p) => p.id !== postId));
-    if (!isDemoMode && currentUser.id !== 'guest') {
+    if (!isDemoMode && currentUser.id !== 'guest' && db) {
       try {
         await deleteDoc(doc(db, 'posts', postId));
       } catch (e) {
-        console.error("Gagal menghapus postingan dari Firestore:", e);
+        logger.error('firestore.delete_post_failed', { error: e, postId });
+        setActionError('Gagal menghapus postingan dari server.');
       }
     }
   };
 
   const likePost = (postId: string) => {
     if (currentUser.id === 'guest') return;
+
+    const targetPost = posts.find((p) => p.id === postId);
+    const alreadyLiked = targetPost ? targetPost.likes.includes(currentUser.id) : false;
 
     setPosts((prev) =>
       prev.map((post) => {
@@ -644,14 +917,24 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         return post;
       })
     );
+
+    if (targetPost && !alreadyLiked) {
+      emitNotification(
+        targetPost.userId,
+        'LIKE',
+        targetPost.bookTitle ? `menyukai postingan Anda tentang "${targetPost.bookTitle}".` : 'menyukai postingan Anda.',
+        { postId: targetPost.id, bookTitle: targetPost.bookTitle }
+      );
+    }
   };
 
   const addComment = (postId: string, commentContent: string) => {
     if (currentUser.id === 'guest') return;
     if (!commentContent.trim()) return;
 
+    const targetPost = posts.find((p) => p.id === postId);
     const newComment: Comment = {
-      id: `comment_${Date.now()}`,
+      id: createUniqueId('comment'),
       userId: currentUser.id,
       displayName: currentUser.displayName,
       avatar: currentUser.avatar,
@@ -670,25 +953,35 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         return post;
       })
     );
+
+    if (targetPost) {
+      emitNotification(
+        targetPost.userId,
+        'COMMENT',
+        targetPost.bookTitle ? `mengomentari postingan Anda di "${targetPost.bookTitle}".` : 'mengomentari postingan Anda.',
+        { postId: targetPost.id, bookTitle: targetPost.bookTitle }
+      );
+    }
   };
 
   const setGoal = (targetBooks: number) => {
     if (currentUser.id === 'guest') return;
 
+    const safeTargetBooks = clampGoalTarget(targetBooks);
     const currentYear = new Date().getFullYear();
     setGoals((prev) => {
       const existingIdx = prev.findIndex((g) => g.userId === currentUser.id && g.year === currentYear);
-      let newGoals = [...prev];
+      const newGoals = [...prev];
       if (existingIdx > -1) {
         newGoals[existingIdx] = {
           ...newGoals[existingIdx],
-          targetBooks,
+          targetBooks: safeTargetBooks,
         };
       } else {
         newGoals.push({
           userId: currentUser.id,
           year: currentYear,
-          targetBooks,
+          targetBooks: safeTargetBooks,
           completedBooksCount: 0,
         });
       }
@@ -700,7 +993,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     if (currentUser.id === 'guest') return undefined;
 
     const newBook: Book = {
-      id: `b_${Date.now()}`,
+      id: createUniqueId('b'),
       title,
       author,
       coverImage: coverImage || 'https://images.unsplash.com/photo-1543002588-bfa74002ed7e?auto=format&fit=crop&w=300&q=80',
@@ -714,7 +1007,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   const addStory = (content: string, bookTitle?: string) => {
     if (currentUser.id === 'guest') return;
     const newStory: Story = {
-      id: `story_${Date.now()}`,
+      id: createUniqueId('story'),
       userId: currentUser.id,
       userDisplayName: currentUser.displayName,
       userAvatar: currentUser.avatar,
@@ -740,7 +1033,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   const addShelf = (name: string) => {
     if (currentUser.id === 'guest') return;
     const newShelf: Shelf = {
-      id: `shelf_${Date.now()}`,
+      id: createUniqueId('shelf'),
       userId: currentUser.id,
       name,
       bookIds: []
@@ -774,20 +1067,30 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     if (exists) return;
 
     const newBuddyRead: BuddyRead = {
-      id: `br_${Date.now()}`,
+      id: createUniqueId('br'),
       userIds: [currentUser.id, buddyUserId],
       bookId,
       createdAt: new Date().toISOString()
     };
 
     setBuddyReads((prev) => [...prev, newBuddyRead]);
+
+    const buddyBook = books.find((b) => b.id === bookId);
+    emitNotification(
+      buddyUserId,
+      'BUDDY_READ',
+      buddyBook
+        ? `mengundang Anda membaca bersama "${buddyBook.title}".`
+        : 'mengundang Anda untuk sesi Buddy Read.',
+      { bookTitle: buddyBook?.title }
+    );
   };
 
   const addBuddyMessage = (buddyReadId: string, content: string) => {
     if (currentUser.id === 'guest' || !content.trim()) return;
     
     const newMessage: BuddyMessage = {
-      id: `bm_${Date.now()}`,
+      id: createUniqueId('bm'),
       buddyReadId,
       userId: currentUser.id,
       userDisplayName: currentUser.displayName,
@@ -797,6 +1100,12 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     };
 
     setBuddyMessages((prev) => [...prev, newMessage]);
+  };
+
+  const markNotificationRead = (notificationId: string) => {
+    setNotifications((prev) =>
+      prev.map((n) => (n.id === notificationId ? { ...n, isRead: true } : n))
+    );
   };
 
   const markAllNotificationsRead = () => {
@@ -817,7 +1126,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     };
     setCurrentUser(updatedCurrentUser);
     if (isDemoMode) {
-      localStorage.setItem('akra_current_user', JSON.stringify(updatedCurrentUser));
+      safeStorageSet('akra_current_user', updatedCurrentUser);
     }
 
     // Update target user in users list
@@ -846,12 +1155,14 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     setCurrentUser(updatedUser);
 
     if (isDemoMode) {
-      localStorage.setItem('akra_current_user', JSON.stringify(updatedUser));
-    } else {
+      safeStorageSet('akra_current_user', updatedUser);
+    } else if (db) {
+      const firestoreDb = db;
       try {
-        await setDoc(doc(db, 'users', currentUser.id), cleanUndefined(updatedUser));
+        await setDoc(doc(firestoreDb, 'users', currentUser.id), toFirestoreData(updatedUser));
       } catch (e) {
-        console.error("Gagal menyimpan profil ke Firestore:", e);
+        logger.error('firestore.save_profile_failed', { error: e });
+        setActionError('Gagal menyimpan perubahan profil ke server.');
       }
     }
 
@@ -863,14 +1174,14 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     // Update posts and comments to reflect new profile info
     setPosts((prev) =>
       prev.map((post) => {
-        let updatedPost = { ...post };
+        const updatedPost = { ...post };
         if (post.userId === currentUser.id) {
           if (updates.displayName) updatedPost.userDisplayName = updates.displayName;
           if (updates.avatar) updatedPost.userAvatar = updates.avatar;
         }
         updatedPost.comments = post.comments.map((comment) => {
           if (comment.userId === currentUser.id) {
-            let updatedComment = { ...comment };
+            const updatedComment = { ...comment };
             if (updates.displayName) updatedComment.displayName = updates.displayName;
             if (updates.avatar) updatedComment.avatar = updates.avatar;
             return updatedComment;
@@ -882,226 +1193,112 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     );
   };
 
+  const unreadNotificationCount = useMemo(
+    () => notifications.filter((n) => !n.isRead).length,
+    [notifications]
+  );
+
+  const contextValue = useMemo<AppContextProps>(
+    () => ({
+      currentUser,
+      users,
+      books,
+      readingProgress,
+      posts,
+      goals,
+      isLoggedIn,
+      viewedUser,
+      setViewedUser,
+      currentTab,
+      setCurrentTab,
+      globalSearchQuery,
+      setGlobalSearchQuery,
+      selectedBookSuggestion,
+      setSelectedBookSuggestion,
+      selectedBook,
+      setSelectedBook,
+      previousTab,
+      setPreviousTab,
+      viewBookDetails,
+      loginWithGoogle,
+      logout,
+      updateProgress,
+      addPost,
+      deletePost,
+      likePost,
+      addComment,
+      setGoal,
+      addBook,
+      updateProfile,
+      stories,
+      addStory,
+      savedPostIds,
+      toggleSavePost,
+      isLoaded,
+      shelves,
+      addShelf,
+      assignBookToShelves,
+      buddyReads,
+      buddyMessages,
+      startBuddyRead,
+      addBuddyMessage,
+      notifications,
+      unreadNotificationCount,
+      markNotificationRead,
+      markAllNotificationsRead,
+      followUser,
+      isFollowing,
+      loadProgressForUser,
+      loadProgressForBooks,
+      loadRecentProgress,
+      language,
+      setLanguage,
+      actionError,
+      clearActionError,
+      toast,
+      showToast,
+      clearToast,
+    }),
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [
+      currentUser,
+      users,
+      books,
+      readingProgress,
+      posts,
+      goals,
+      isLoggedIn,
+      viewedUser,
+      currentTab,
+      globalSearchQuery,
+      selectedBookSuggestion,
+      selectedBook,
+      previousTab,
+      stories,
+      savedPostIds,
+      isLoaded,
+      shelves,
+      buddyReads,
+      buddyMessages,
+      notifications,
+      unreadNotificationCount,
+      loadProgressForUser,
+      loadProgressForBooks,
+      loadRecentProgress,
+      language,
+      actionError,
+      toast,
+    ]
+  );
+
   return (
-    <AppContext.Provider
-      value={{
-        currentUser,
-        users,
-        books,
-        readingProgress,
-        posts,
-        goals,
-        isLoggedIn,
-        viewedUser,
-        setViewedUser,
-        currentTab,
-        setCurrentTab,
-        globalSearchQuery,
-        setGlobalSearchQuery,
-        selectedBookSuggestion,
-        setSelectedBookSuggestion,
-        selectedBook,
-        setSelectedBook,
-        previousTab,
-        setPreviousTab,
-        viewBookDetails,
-        loginWithGoogle,
-        logout,
-        updateProgress,
-        loadProgressForUser,
-        loadProgressForBooks,
-        loadRecentProgress,
-        addPost,
-        deletePost,
-        likePost,
-        addComment,
-        setGoal,
-        addBook,
-        updateProfile,
-        stories,
-        addStory,
-        savedPostIds,
-        toggleSavePost,
-        isLoaded,
-        shelves,
-        addShelf,
-        assignBookToShelves,
-        buddyReads,
-        buddyMessages,
-        startBuddyRead,
-        addBuddyMessage,
-        notifications,
-        unreadNotificationCount: notifications.filter(n => !n.isRead).length,
-        markAllNotificationsRead,
-        followUser,
-        isFollowing,
-        language,
-        setLanguage,
-      }}
-    >
+    <AppContext.Provider value={contextValue}>
       {children}
     </AppContext.Provider>
   );
 };
 
-export const translations = {
-  id: {
-    // Header & BottomNav
-    searchPlaceholder: "Cari judul buku atau penulis...",
-    home: "Beranda",
-    myBooks: "Perpustakaan Saya",
-    buddyRead: "Baca Bareng",
-    profile: "Profil",
-    myProfile: "Profil Saya",
-    logout: "Keluar",
-    loginWithGoogle: "Masuk dengan Google",
-    searchingBook: "Mencari buku...",
-    newBooks: "Buku Baru",
-    noResults: "Tidak ada hasil yang ditemukan.",
-    viewAllNotif: "Lihat semua aktivitas →",
-    // Feed
-    feedTitle: "Aktivitas Terbaru",
-    recomBookmates: "Rekomendasi dari Bookmates",
-    currReadingWidget: "Sedang Dibaca",
-    noActiveBooks: "Belum ada buku aktif. Silakan pilih buku dari perpustakaan.",
-    viewAll: "Lihat Semua",
-    addBook: "Tambah Buku",
-    noRecommendations: "Belum Ada Rekomendasi",
-    inviteFriends: "Undang atau ikuti teman lain untuk melihat rekomendasi bacaan mereka.",
-    like: "Suka",
-    comment: "Komentar",
-    save: "Simpan",
-    saved: "Tersimpan",
-    delete: "Hapus",
-    rateIt: "Beri rating:",
-    wantToRead: "Ingin Baca",
-    currentlyReading: "Sedang Membaca",
-    read: "Selesai Membaca",
-    writeCommentPlaceholder: "Tulis komentar...",
-    deleteActivityTitle: "Hapus Aktivitas?",
-    deleteActivityConfirm: "Apakah Anda yakin ingin menghapus aktivitas membaca ini? Tindakan ini tidak dapat dibatalkan.",
-    cancel: "Batal",
-    shareQuoteTitle: "Bagikan Kutipan",
-    shareThoughtTitle: "Bagikan Pemikiran",
-    sharePhotoTitle: "Bagikan Foto",
-    postButton: "Posting",
-    selectBookPlaceholder: "Pilih buku terkait...",
-    // Library
-    libraryTitle: "Perpustakaan Saya",
-    libraryDesc: "Kelola koleksi buku Anda dan catat progres membaca harian.",
-    allBooks: "Semua Buku",
-    wantToReadShelf: "Rencana Baca",
-    currentlyReadingShelf: "Sedang dibaca",
-    completedShelf: "Selesai dibaca",
-    pagesOf: "halaman",
-    currentPage: "Halaman saat ini:",
-    // Profile
-    bookshelf: "Rak Buku",
-    updates: "Aktivitas",
-    quotes: "Kutipan",
-    readingGoal: "Target Membaca",
-    completed: "Selesai",
-    booksCompleted: "buku selesai",
-    noActivity: "Belum ada aktivitas.",
-    startActivityDesc: "Update progres buku untuk memulai!",
-    noQuotes: "Belum ada kutipan.",
-    shareQuoteDesc: "Bagikan kutipan favorit dari buku yang kamu baca!",
-    readingStats: "Statistik Membaca",
-    avgRating: "Rating Rata-rata",
-    pagesReadCount: "Halaman",
-    editProfile: "Edit Profil",
-    saveProfile: "Simpan Perubahan",
-    // Details
-    rateThisBook: "Beri nilai untuk buku ini",
-    aboutAuthor: "Tentang Penulis",
-    bookDetailsEditions: "Detail buku & edisi",
-    noPenilaian: "Belum ada penilaian",
-    sedangMembaca: "sedang membaca",
-    inginMembaca: "ingin membaca",
-    selesaiMembaca: "selesai membaca",
-    noAppUsersProgress: "Belum ada pengguna aplikasi yang mencatat progres untuk buku ini.",
-    firstPublished: "Pertama kali diterbitkan",
-    simpan: "Simpan"
-  },
-  en: {
-    // Header & BottomNav
-    searchPlaceholder: "Search book title or author...",
-    home: "Home",
-    myBooks: "My Library",
-    buddyRead: "Buddy Read",
-    profile: "Profile",
-    myProfile: "My Profile",
-    logout: "Log Out",
-    loginWithGoogle: "Sign in with Google",
-    searchingBook: "Searching books...",
-    newBooks: "New Books",
-    noResults: "No results found.",
-    viewAllNotif: "View all activity →",
-    // Feed
-    feedTitle: "Recent Activity",
-    recomBookmates: "Recommendations from Bookmates",
-    currReadingWidget: "Currently Reading",
-    noActiveBooks: "No active books. Please select a book from library.",
-    viewAll: "View All",
-    addBook: "Add Book",
-    noRecommendations: "No Recommendations Yet",
-    inviteFriends: "Invite or follow other friends to see their reading recommendations.",
-    like: "Like",
-    comment: "Comment",
-    save: "Save",
-    saved: "Saved",
-    delete: "Delete",
-    rateIt: "Rate it:",
-    wantToRead: "Want to Read",
-    currentlyReading: "Currently Reading",
-    read: "Read",
-    writeCommentPlaceholder: "Write a comment...",
-    deleteActivityTitle: "Delete Activity?",
-    deleteActivityConfirm: "Are you sure you want to delete this reading activity? This action cannot be undone.",
-    cancel: "Cancel",
-    shareQuoteTitle: "Share Quote",
-    shareThoughtTitle: "Share Thought",
-    sharePhotoTitle: "Share Photo",
-    postButton: "Post",
-    selectBookPlaceholder: "Select related book...",
-    // Library
-    libraryTitle: "My Library",
-    libraryDesc: "Manage your book collection and log daily reading progress.",
-    allBooks: "All Books",
-    wantToReadShelf: "Want to Read",
-    currentlyReadingShelf: "Currently Reading",
-    completedShelf: "Completed",
-    pagesOf: "pages",
-    currentPage: "Current page:",
-    // Profile
-    bookshelf: "Bookshelf",
-    updates: "Updates",
-    quotes: "Quotes",
-    readingGoal: "Reading Goal",
-    completed: "Completed",
-    booksCompleted: "books completed",
-    noActivity: "No activity yet.",
-    startActivityDesc: "Update book progress to start!",
-    noQuotes: "No quotes yet.",
-    shareQuoteDesc: "Share your favorite quote from the book you're reading!",
-    readingStats: "Reading Statistics",
-    avgRating: "Avg Rating",
-    pagesReadCount: "Pages",
-    editProfile: "Edit Profile",
-    saveProfile: "Save Changes",
-    // Details
-    rateThisBook: "Rate this book",
-    aboutAuthor: "About the Author",
-    bookDetailsEditions: "Book details & editions",
-    noPenilaian: "No ratings yet",
-    sedangMembaca: "currently reading",
-    inginMembaca: "want to read",
-    selesaiMembaca: "finished reading",
-    noAppUsersProgress: "No app users have logged progress for this book yet.",
-    firstPublished: "First published",
-    simpan: "Save"
-  }
-};
+export { translations } from '../lib/i18n';
 
 export const useApp = () => {
   const context = useContext(AppContext);
